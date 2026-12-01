@@ -2,7 +2,7 @@ name: Placement Analytics Refresh
 
 on:
   schedule:
-    - cron: '0 */3 * * *'
+    - cron: "0 */3 * * *"
 
   workflow_dispatch:
 
@@ -14,29 +14,35 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  refresh:
+
+  refresh-placement-analytics:
+
     runs-on: ubuntu-latest
 
     timeout-minutes: 120
 
     steps:
 
-      - name: Checkout repository
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Setup Python
+      - name: Set Up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-          cache: pip
+          python-version: "3.11"
+          cache: "pip"
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
 
       - name: Refresh Placement Analytics
         env:
           METABASE_API_KEY: ${{ secrets.METABASE_API_KEY }}
           GCP_SERVICE_ACCOUNT_JSON: ${{ secrets.GCP_SERVICE_ACCOUNT_JSON }}
           SHEETS_MODE: connected
+          ALLOW_EMPTY_EXPORTS: "false"
 
-        run: python placement_refresh.py
+        run: |
+          python placement_refresh.py
