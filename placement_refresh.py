@@ -55,25 +55,29 @@ CARDS = [
     }
 ]
 
-# Supported modes:
-# connected = Refresh BigQuery + Connected Sheets
-# raw       = Refresh BigQuery + ordinary spreadsheet tabs
-# both      = Refresh all of the above
+# connected = BigQuery + Connected Sheets
+# raw       = BigQuery + ordinary Sheets
+# both      = BigQuery + all six Sheets tabs
 
 SHEETS_MODE = os.getenv(
     "SHEETS_MODE",
-    "connected"
+    "both"
 ).lower().strip()
 
 MAX_SHEET_CELLS = 10_000_000
-CHUNK_SIZE = 500
+
+CHUNK_SIZE = 1000
+MAX_BATCH_BYTES = 1_500_000
+SHEETS_WRITE_DELAY = 1.2
 
 CONNECTED_REFRESH_TIMEOUT = 900
 CONNECTED_POLL_INTERVAL = 15
 
 ALLOW_EMPTY_EXPORTS = (
-    os.getenv("ALLOW_EMPTY_EXPORTS", "false").lower()
-    == "true"
+    os.getenv(
+        "ALLOW_EMPTY_EXPORTS",
+        "false"
+    ).lower() == "true"
 )
 
 logging.basicConfig(
@@ -82,6 +86,8 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger(__name__)
+
+csv.field_size_limit(10_000_000)
 
 
 # ==========================================
@@ -230,6 +236,7 @@ def fetch_card(card, directory):
     ) as file:
 
         reader = csv.reader(file)
+
         headers = next(reader, None)
 
         if not headers:
@@ -358,6 +365,17 @@ def upload_bigquery(export):
             f"BigQuery column count mismatch: {table_id}"
         )
 
+    actual_columns = [
+        field.name
+        for field in table.schema
+    ]
+
+    if actual_columns != normalized:
+
+        raise RuntimeError(
+            f"BigQuery schema mismatch: {table_id}"
+        )
+
     logger.info(
         "BigQuery updated: %s | %s rows | %s columns",
         table_id,
@@ -447,10 +465,68 @@ def get_connected_sources():
 
 
 # ==========================================
-# CONNECTED SHEETS REFRESH STATUS
+# CONNECTED SHEETS STATUS
 # ==========================================
 
-def wait_for_connected_refresh(sources):
+def get_connected_statuses():
+
+    spreadsheet = (
+        sheets_service.spreadsheets()
+        .get(
+            spreadsheetId=SPREADSHEET_ID,
+            fields=(
+                "sheets("
+                "properties("
+                "title,"
+                "sheetType,"
+                "dataSourceSheetProperties"
+                ")"
+                ")"
+            )
+        )
+        .execute(num_retries=3)
+    )
+
+    statuses = {}
+
+    for sheet in spreadsheet.get("sheets", []):
+
+        properties = sheet.get(
+            "properties",
+            {}
+        )
+
+        source_properties = properties.get(
+            "dataSourceSheetProperties",
+            {}
+        )
+
+        source_id = source_properties.get(
+            "dataSourceId"
+        )
+
+        if not source_id:
+            continue
+
+        statuses[source_id] = {
+            "title": properties.get("title"),
+            "status": source_properties.get(
+                "dataExecutionStatus",
+                {}
+            )
+        }
+
+    return statuses
+
+
+# ==========================================
+# WAIT FOR CONNECTED SHEETS REFRESH
+# ==========================================
+
+def wait_for_connected_refresh(
+    sources,
+    previous_statuses
+):
 
     pending_ids = {
         source["data_source_id"]
@@ -462,6 +538,8 @@ def wait_for_connected_refresh(sources):
         + CONNECTED_REFRESH_TIMEOUT
     )
 
+    observed_running = set()
+
     while pending_ids:
 
         if time.monotonic() >= deadline:
@@ -472,46 +550,22 @@ def wait_for_connected_refresh(sources):
                 f"Pending data sources: {pending_ids}"
             )
 
-        spreadsheet = (
-            sheets_service.spreadsheets()
-            .get(
-                spreadsheetId=SPREADSHEET_ID,
-                fields=(
-                    "sheets("
-                    "properties("
-                    "title,"
-                    "sheetType,"
-                    "dataSourceSheetProperties"
-                    ")"
-                    ")"
-                )
-            )
-            .execute(num_retries=3)
-        )
+        statuses = get_connected_statuses()
 
-        for sheet in spreadsheet.get("sheets", []):
+        for source_id in list(pending_ids):
 
-            properties = sheet.get(
-                "properties",
+            current = statuses.get(
+                source_id,
                 {}
             )
 
-            title = properties.get("title")
-
-            source_properties = properties.get(
-                "dataSourceSheetProperties",
-                {}
+            title = current.get(
+                "title",
+                source_id
             )
 
-            source_id = source_properties.get(
-                "dataSourceId"
-            )
-
-            if source_id not in pending_ids:
-                continue
-
-            status = source_properties.get(
-                "dataExecutionStatus",
+            status = current.get(
+                "status",
                 {}
             )
 
@@ -520,11 +574,33 @@ def wait_for_connected_refresh(sources):
                 "UNKNOWN"
             )
 
+            previous_status = (
+                previous_statuses
+                .get(source_id, {})
+                .get("status", {})
+            )
+
+            previous_refresh = (
+                previous_status.get(
+                    "lastRefreshTime"
+                )
+            )
+
+            current_refresh = status.get(
+                "lastRefreshTime"
+            )
+
             logger.info(
                 "Connected Sheet %s: %s",
                 title,
                 state
             )
+
+            if state == "RUNNING":
+
+                observed_running.add(
+                    source_id
+                )
 
             if state == "FAILED":
 
@@ -537,12 +613,42 @@ def wait_for_connected_refresh(sources):
 
             if state == "SUCCEEDED":
 
-                pending_ids.discard(source_id)
-
-                logger.info(
-                    "Connected data source reports success: %s",
-                    title
+                refresh_changed = (
+                    current_refresh is not None
+                    and current_refresh != previous_refresh
                 )
+
+                running_completed = (
+                    source_id in observed_running
+                )
+
+                timestamp_unavailable = (
+                    current_refresh is None
+                    and previous_refresh is None
+                )
+
+                if (
+                    refresh_changed
+                    or running_completed
+                    or timestamp_unavailable
+                ):
+
+                    if timestamp_unavailable:
+
+                        logger.warning(
+                            "Refresh timestamp unavailable "
+                            "for %s; relying on execution state.",
+                            title
+                        )
+
+                    pending_ids.discard(
+                        source_id
+                    )
+
+                    logger.info(
+                        "Connected data source reports success: %s",
+                        title
+                    )
 
         if pending_ids:
 
@@ -565,6 +671,8 @@ def refresh_connected_sheets(sources):
     logger.info(
         "Starting Connected Sheets refresh"
     )
+
+    previous_statuses = get_connected_statuses()
 
     refresh_requests = []
 
@@ -619,7 +727,170 @@ def refresh_connected_sheets(sources):
 
     time.sleep(15)
 
-    wait_for_connected_refresh(sources)
+    wait_for_connected_refresh(
+        sources,
+        previous_statuses
+    )
+
+
+# ==========================================
+# GOOGLE SHEETS RETRY HELPER
+# ==========================================
+
+def sheets_retry(
+    operation,
+    description,
+    max_attempts=7
+):
+
+    for attempt in range(max_attempts):
+
+        try:
+
+            return operation()
+
+        except gspread.exceptions.APIError as error:
+
+            response = getattr(
+                error,
+                "response",
+                None
+            )
+
+            status_code = getattr(
+                response,
+                "status_code",
+                None
+            )
+
+            retryable = status_code in [
+                429,
+                500,
+                502,
+                503,
+                504
+            ]
+
+            if (
+                not retryable
+                or attempt == max_attempts - 1
+            ):
+
+                raise
+
+            wait_time = min(
+                120,
+                5 * (2 ** attempt)
+            )
+
+            logger.warning(
+                "%s failed with API status %s. "
+                "Retrying in %s seconds.",
+                description,
+                status_code,
+                wait_time
+            )
+
+            time.sleep(wait_time)
+
+
+# ==========================================
+# FROZEN ROW AND COLUMN HELPERS
+# ==========================================
+
+def get_frozen_dimensions(worksheet):
+
+    grid_properties = (
+        worksheet._properties.get(
+            "gridProperties",
+            {}
+        )
+    )
+
+    frozen_rows = int(
+        grid_properties.get(
+            "frozenRowCount",
+            0
+        ) or 0
+    )
+
+    frozen_cols = int(
+        grid_properties.get(
+            "frozenColumnCount",
+            0
+        ) or 0
+    )
+
+    return frozen_rows, frozen_cols
+
+
+def get_safe_dimensions(
+    worksheet,
+    requested_rows,
+    requested_cols
+):
+
+    frozen_rows, frozen_cols = (
+        get_frozen_dimensions(worksheet)
+    )
+
+    safe_rows = max(
+        2,
+        requested_rows,
+        frozen_rows + 1
+    )
+
+    safe_cols = max(
+        2,
+        requested_cols,
+        frozen_cols + 1
+    )
+
+    return safe_rows, safe_cols
+
+
+def safe_resize(
+    worksheet,
+    requested_rows,
+    requested_cols
+):
+
+    safe_rows, safe_cols = (
+        get_safe_dimensions(
+            worksheet,
+            requested_rows,
+            requested_cols
+        )
+    )
+
+    frozen_rows, frozen_cols = (
+        get_frozen_dimensions(worksheet)
+    )
+
+    logger.info(
+        "Resizing %s | Rows: %s | Columns: %s | "
+        "Frozen rows: %s | Frozen columns: %s",
+        worksheet.title,
+        safe_rows,
+        safe_cols,
+        frozen_rows,
+        frozen_cols
+    )
+
+    if (
+        worksheet.row_count == safe_rows
+        and worksheet.col_count == safe_cols
+    ):
+
+        return
+
+    sheets_retry(
+        lambda: worksheet.resize(
+            rows=safe_rows,
+            cols=safe_cols
+        ),
+        f"Resize {worksheet.title}"
+    )
 
 
 # ==========================================
@@ -633,9 +904,19 @@ def validate_sheet_capacity(book, exports):
         for export in exports
     }
 
+    worksheets = sheets_retry(
+        lambda: book.worksheets(),
+        "Fetch worksheet metadata"
+    )
+
+    existing_worksheets = {
+        worksheet.title: worksheet
+        for worksheet in worksheets
+    }
+
     existing_cells = 0
 
-    for worksheet in book.worksheets():
+    for worksheet in worksheets:
 
         sheet_type = worksheet._properties.get(
             "sheetType",
@@ -658,11 +939,47 @@ def validate_sheet_capacity(book, exports):
                 "Sheets data source. Overwrite blocked."
             )
 
-    required_cells = sum(
-        (export["row_count"] + 1)
-        * len(export["headers"])
-        for export in exports
-    )
+    required_cells = 0
+
+    for export in exports:
+
+        worksheet = existing_worksheets.get(
+            export["sheet"]
+        )
+
+        required_rows = (
+            export["row_count"] + 1
+        )
+
+        required_cols = len(
+            export["headers"]
+        )
+
+        if worksheet is not None:
+
+            required_rows, required_cols = (
+                get_safe_dimensions(
+                    worksheet,
+                    required_rows,
+                    required_cols
+                )
+            )
+
+        else:
+
+            required_rows = max(
+                2,
+                required_rows
+            )
+
+            required_cols = max(
+                2,
+                required_cols
+            )
+
+        required_cells += (
+            required_rows * required_cols
+        )
 
     total_cells = (
         existing_cells + required_cells
@@ -697,9 +1014,6 @@ def validate_sheet_capacity(book, exports):
 
 def format_sheet_headers(headers):
 
-    # Keep spacer columns blank in ordinary Sheets.
-    # BigQuery retains unique column names.
-
     spacer_columns = {
         "blank_q",
         "blank_x",
@@ -724,83 +1038,115 @@ def write_sheet_batch(
     batch
 ):
 
-    max_attempts = 5
+    if not batch:
+        return
 
-    for attempt in range(max_attempts):
+    sheets_retry(
+        lambda: worksheet.update(
+            range_name=f"A{start_row}",
+            values=batch,
+            raw=True
+        ),
+        (
+            f"Write {worksheet.title} "
+            f"rows {start_row}-"
+            f"{start_row + len(batch) - 1}"
+        )
+    )
 
-        try:
+    time.sleep(
+        SHEETS_WRITE_DELAY
+    )
 
-            worksheet.update(
-                range_name=f"A{start_row}",
-                values=batch,
-                raw=True
-            )
 
-            return
+# ==========================================
+# ESTIMATE BATCH PAYLOAD SIZE
+# ==========================================
 
-        except gspread.exceptions.APIError as error:
+def estimate_row_bytes(row):
 
-            response = getattr(
-                error,
-                "response",
-                None
-            )
+    return len(
+        json.dumps(
+            row,
+            ensure_ascii=True
+        ).encode("utf-8")
+    ) + 2
 
-            status_code = getattr(
-                response,
-                "status_code",
-                None
-            )
 
-            retryable = status_code in [
-                429,
-                500,
-                502,
-                503,
-                504
-            ]
+# ==========================================
+# VALIDATE ORDINARY SHEETS DATA
+# ==========================================
 
-            if (
-                not retryable
-                or attempt == max_attempts - 1
+def validate_raw_exports(exports):
+
+    for export in exports:
+
+        with open(
+            export["path"],
+            encoding="utf-8-sig",
+            newline=""
+        ) as file:
+
+            reader = csv.reader(file)
+
+            for row_number, row in enumerate(
+                reader,
+                start=1
             ):
-                raise
 
-            wait_time = min(
-                60,
-                5 * (2 ** attempt)
-            )
+                for column_number, value in enumerate(
+                    row,
+                    start=1
+                ):
 
-            logger.warning(
-                "Sheets API error %s. "
-                "Retrying in %s seconds.",
-                status_code,
-                wait_time
-            )
+                    if len(value) > 50_000:
 
-            time.sleep(wait_time)
+                        raise RuntimeError(
+                            f"Google Sheets cell limit exceeded "
+                            f"in {export['sheet']}, "
+                            f"row {row_number}, "
+                            f"column {column_number}. "
+                            "Raw refresh blocked to avoid "
+                            "silently truncating data."
+                        )
+
+    logger.info(
+        "All raw exports passed cell-length validation."
+    )
 
 
 # ==========================================
-# UPLOAD TO ORDINARY GOOGLE SHEETS
+# FIND OR CREATE ORDINARY WORKSHEET
 # ==========================================
 
-def upload_google_sheet(book, export):
+def get_or_create_raw_worksheet(
+    book,
+    export
+):
 
     sheet_name = export["sheet"]
 
     try:
 
-        worksheet = book.worksheet(
-            sheet_name
+        worksheet = sheets_retry(
+            lambda: book.worksheet(sheet_name),
+            f"Find worksheet {sheet_name}"
         )
 
     except gspread.WorksheetNotFound:
 
         worksheet = book.add_worksheet(
             title=sheet_name,
-            rows=1,
-            cols=len(export["headers"])
+            rows=2,
+            cols=max(
+                2,
+                len(export["headers"])
+            )
+        )
+
+        logger.info(
+            "Created ordinary worksheet: %s",
+            sheet_name
         )
 
     if worksheet._properties.get(
@@ -812,15 +1158,129 @@ def upload_google_sheet(book, export):
             f"Cannot overwrite Connected Sheet: {sheet_name}"
         )
 
-    worksheet.clear()
+    return worksheet
 
-    worksheet.resize(
-        rows=max(
-            1,
-            export["row_count"] + 1
-        ),
-        cols=len(export["headers"])
+
+# ==========================================
+# PLAN RAW SHEET RESIZES
+# ==========================================
+
+def prepare_raw_worksheets(
+    book,
+    exports
+):
+
+    worksheets = {}
+
+    for export in exports:
+
+        worksheet = get_or_create_raw_worksheet(
+            book,
+            export
+        )
+
+        worksheets[export["sheet"]] = worksheet
+
+    resize_plan = []
+
+    for export in exports:
+
+        worksheet = worksheets[
+            export["sheet"]
+        ]
+
+        final_rows, final_cols = (
+            get_safe_dimensions(
+                worksheet,
+                export["row_count"] + 1,
+                len(export["headers"])
+            )
+        )
+
+        current_cells = (
+            worksheet.row_count
+            * worksheet.col_count
+        )
+
+        final_cells = (
+            final_rows * final_cols
+        )
+
+        resize_plan.append({
+            "worksheet": worksheet,
+            "rows": final_rows,
+            "cols": final_cols,
+            "cell_difference": (
+                final_cells - current_cells
+            )
+        })
+
+    # Shrink worksheets that need fewer cells first.
+    # Then expand worksheets that need more cells.
+    # No temporary 1x1 resize is necessary.
+
+    resize_plan.sort(
+        key=lambda item: item["cell_difference"]
     )
+
+    for item in resize_plan:
+
+        safe_resize(
+            item["worksheet"],
+            item["rows"],
+            item["cols"]
+        )
+
+    logger.info(
+        "All ordinary worksheets resized safely."
+    )
+
+    return worksheets
+
+
+# ==========================================
+# UPLOAD TO ORDINARY GOOGLE SHEETS
+# ==========================================
+
+def upload_google_sheet(
+    book,
+    export,
+    worksheet=None
+):
+
+    sheet_name = export["sheet"]
+
+    if worksheet is None:
+
+        worksheet = get_or_create_raw_worksheet(
+            book,
+            export
+        )
+
+    if worksheet._properties.get(
+        "sheetType",
+        "GRID"
+    ) != "GRID":
+
+        raise RuntimeError(
+            f"Cannot overwrite Connected Sheet: {sheet_name}"
+        )
+
+    # Resize safely before writing.
+    # Frozen headers and columns are preserved.
+
+    safe_resize(
+        worksheet,
+        export["row_count"] + 1,
+        len(export["headers"])
+    )
+
+    logger.info(
+        "Uploading ordinary worksheet: %s",
+        sheet_name
+    )
+
+    written_rows = 0
 
     with open(
         export["path"],
@@ -832,19 +1292,33 @@ def upload_google_sheet(book, export):
 
         original_headers = next(reader)
 
-        batch = [
+        formatted_headers = (
             format_sheet_headers(
                 original_headers
             )
+        )
+
+        batch = [
+            formatted_headers
         ]
+
+        batch_bytes = estimate_row_bytes(
+            formatted_headers
+        )
 
         start_row = 1
 
         for row in reader:
 
-            batch.append(row)
+            row_bytes = estimate_row_bytes(row)
 
-            if len(batch) >= CHUNK_SIZE:
+            if batch and (
+                len(batch) >= CHUNK_SIZE
+                or (
+                    batch_bytes + row_bytes
+                    > MAX_BATCH_BYTES
+                )
+            ):
 
                 write_sheet_batch(
                     worksheet,
@@ -852,10 +1326,28 @@ def upload_google_sheet(book, export):
                     batch
                 )
 
-                start_row += len(batch)
-                batch = []
+                written_rows += len(batch)
 
-                time.sleep(1.2)
+                start_row += len(batch)
+
+                batch = []
+                batch_bytes = 0
+
+                if (
+                    written_rows % 10_000
+                    < CHUNK_SIZE
+                ):
+
+                    logger.info(
+                        "%s progress: %s / %s rows",
+                        sheet_name,
+                        max(0, written_rows - 1),
+                        export["row_count"]
+                    )
+
+            batch.append(row)
+
+            batch_bytes += row_bytes
 
         if batch:
 
@@ -864,6 +1356,67 @@ def upload_google_sheet(book, export):
                 start_row,
                 batch
             )
+
+            written_rows += len(batch)
+
+    expected_rows = (
+        export["row_count"] + 1
+    )
+
+    if written_rows != expected_rows:
+
+        raise RuntimeError(
+            f"Google Sheets write count mismatch: "
+            f"{sheet_name}. "
+            f"Expected {expected_rows}, "
+            f"written {written_rows}"
+        )
+
+    # Clear any extra rows or columns retained
+    # solely because of frozen grid dimensions.
+
+    extra_ranges = []
+
+    if worksheet.row_count > expected_rows:
+
+        extra_ranges.append(
+            gspread.utils.rowcol_to_a1(
+                expected_rows + 1,
+                1
+            )
+            + ":"
+            + gspread.utils.rowcol_to_a1(
+                worksheet.row_count,
+                worksheet.col_count
+            )
+        )
+
+    expected_cols = len(
+        export["headers"]
+    )
+
+    if worksheet.col_count > expected_cols:
+
+        extra_ranges.append(
+            gspread.utils.rowcol_to_a1(
+                1,
+                expected_cols + 1
+            )
+            + ":"
+            + gspread.utils.rowcol_to_a1(
+                expected_rows,
+                worksheet.col_count
+            )
+        )
+
+    if extra_ranges:
+
+        sheets_retry(
+            lambda: worksheet.batch_clear(
+                extra_ranges
+            ),
+            f"Clear unused cells in {sheet_name}"
+        )
 
     logger.info(
         "Google Sheet updated: %s | %s rows | %s columns",
@@ -874,41 +1427,174 @@ def upload_google_sheet(book, export):
 
 
 # ==========================================
+# VERIFY ORDINARY GOOGLE SHEETS
+# ==========================================
+
+def verify_raw_sheet(
+    worksheet,
+    export
+):
+
+    expected_headers = (
+        format_sheet_headers(
+            export["headers"]
+        )
+    )
+
+    expected_columns = len(
+        expected_headers
+    )
+
+    header_end = gspread.utils.rowcol_to_a1(
+        1,
+        expected_columns
+    )
+
+    actual_values = sheets_retry(
+        lambda: worksheet.get(
+            f"A1:{header_end}"
+        ),
+        f"Verify headers for {worksheet.title}"
+    )
+
+    actual_headers = (
+        list(actual_values[0])
+        if actual_values
+        else []
+    )
+
+    actual_headers += [
+        ""
+    ] * max(
+        0,
+        expected_columns - len(actual_headers)
+    )
+
+    if actual_headers != expected_headers:
+
+        raise RuntimeError(
+            f"Header verification failed: "
+            f"{worksheet.title}"
+        )
+
+    if export["row_count"] > 0:
+
+        expected_last_row = None
+
+        with open(
+            export["path"],
+            encoding="utf-8-sig",
+            newline=""
+        ) as file:
+
+            reader = csv.reader(file)
+
+            next(reader)
+
+            for row in reader:
+
+                expected_last_row = row
+
+        last_row_number = (
+            export["row_count"] + 1
+        )
+
+        last_cell = (
+            gspread.utils.rowcol_to_a1(
+                last_row_number,
+                expected_columns
+            )
+        )
+
+        last_values = sheets_retry(
+            lambda: worksheet.get(
+                f"A{last_row_number}:{last_cell}",
+                value_render_option="UNFORMATTED_VALUE"
+            ),
+            f"Verify last row for {worksheet.title}"
+        )
+
+        actual_last_row = (
+            list(last_values[0])
+            if last_values
+            else []
+        )
+
+        actual_last_row += [
+            ""
+        ] * max(
+            0,
+            expected_columns - len(actual_last_row)
+        )
+
+        actual_last_row = [
+            str(value)
+            for value in actual_last_row
+        ]
+
+        if actual_last_row != expected_last_row:
+
+            raise RuntimeError(
+                f"Last-row verification failed: "
+                f"{worksheet.title}"
+            )
+
+    logger.info(
+        "Ordinary worksheet verified: %s",
+        worksheet.title
+    )
+
+
+# ==========================================
 # REFRESH ALL ORDINARY SHEETS
 # ==========================================
 
-def refresh_raw_sheets(book, exports):
+def refresh_raw_sheets(
+    book,
+    exports
+):
+
+    logger.info(
+        "Starting ordinary Google Sheets refresh"
+    )
 
     validate_sheet_capacity(
         book,
         exports
     )
 
-    target_tabs = {
-        export["sheet"]
-        for export in exports
-    }
+    validate_raw_exports(
+        exports
+    )
 
-    # Shrink target tabs before uploading.
-    # Prevents temporary spreadsheet capacity issues.
+    # Prepare final worksheet dimensions directly.
+    # This replaces the previous 1x1 resize logic.
 
-    for worksheet in book.worksheets():
-
-        if worksheet.title in target_tabs:
-
-            worksheet.clear()
-
-            worksheet.resize(
-                rows=1,
-                cols=1
-            )
+    worksheets = prepare_raw_worksheets(
+        book,
+        exports
+    )
 
     for export in exports:
 
+        worksheet = worksheets[
+            export["sheet"]
+        ]
+
         upload_google_sheet(
             book,
+            export,
+            worksheet=worksheet
+        )
+
+        verify_raw_sheet(
+            worksheet,
             export
         )
+
+    logger.info(
+        "All ordinary Google Sheets tabs refreshed."
+    )
 
 
 # ==========================================
@@ -938,8 +1624,6 @@ def main():
             f"Invalid SHEETS_MODE: {SHEETS_MODE}"
         )
 
-    # Verify BigQuery dataset exists.
-
     bq_client.get_dataset(
         f"{PROJECT_ID}.{DATASET_ID}"
     )
@@ -948,9 +1632,9 @@ def main():
 
         exports = []
 
-        # ----------------------------------
+        # ==================================
         # STEP 1: FETCH ALL METABASE CARDS
-        # ----------------------------------
+        # ==================================
 
         for card in CARDS:
 
@@ -961,9 +1645,9 @@ def main():
 
             exports.append(export)
 
-        # ----------------------------------
+        # ==================================
         # STEP 2: VALIDATE SHEETS CONFIG
-        # ----------------------------------
+        # ==================================
 
         connected_sources = []
         book = None
@@ -982,8 +1666,11 @@ def main():
             "both"
         }:
 
-            book = gs_client.open_by_key(
-                SPREADSHEET_ID
+            book = sheets_retry(
+                lambda: gs_client.open_by_key(
+                    SPREADSHEET_ID
+                ),
+                "Open placement spreadsheet"
             )
 
             validate_sheet_capacity(
@@ -991,9 +1678,13 @@ def main():
                 exports
             )
 
-        # ----------------------------------
+            validate_raw_exports(
+                exports
+            )
+
+        # ==================================
         # STEP 3: REFRESH BIGQUERY
-        # ----------------------------------
+        # ==================================
 
         for export in exports:
 
@@ -1003,9 +1694,9 @@ def main():
             "All three BigQuery tables refreshed."
         )
 
-        # ----------------------------------
+        # ==================================
         # STEP 4: REFRESH CONNECTED SHEETS
-        # ----------------------------------
+        # ==================================
 
         if SHEETS_MODE in {
             "connected",
@@ -1018,9 +1709,9 @@ def main():
                 connected_sources
             )
 
-        # ----------------------------------
-        # STEP 5: REFRESH RAW SHEETS
-        # ----------------------------------
+        # ==================================
+        # STEP 5: REFRESH ORDINARY SHEETS
+        # ==================================
 
         if SHEETS_MODE in {
             "raw",
@@ -1032,9 +1723,9 @@ def main():
                 exports
             )
 
-        # ----------------------------------
-        # STEP 6: SUMMARY
-        # ----------------------------------
+        # ==================================
+        # STEP 6: FINAL SUMMARY
+        # ==================================
 
         logger.info("=" * 60)
 
@@ -1063,6 +1754,28 @@ def main():
             "Google Sheets mode: %s",
             SHEETS_MODE
         )
+
+        logger.info(
+            "BigQuery refresh: SUCCESS"
+        )
+
+        if SHEETS_MODE in {
+            "connected",
+            "both"
+        }:
+
+            logger.info(
+                "Connected Sheets refresh: SUCCESS"
+            )
+
+        if SHEETS_MODE in {
+            "raw",
+            "both"
+        }:
+
+            logger.info(
+                "Ordinary Sheets refresh: SUCCESS"
+            )
 
         logger.info(
             "Placement Analytics Refresh completed"
