@@ -39,7 +39,7 @@ CARDS = [
         "card_id": 14173,
         "table": "referrals_with_status",
         "sheet": "Referrals with Status",
-        "columns": 29
+        "columns": 30
     },
     {
         "card_id": 14174,
