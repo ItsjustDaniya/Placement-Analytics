@@ -6,6 +6,8 @@ import time
 import logging
 import tempfile
 from pathlib import Path
+from datetime import date, datetime, timedelta
+from collections import defaultdict
 
 import requests
 import gspread
@@ -293,6 +295,101 @@ def fetch_card(card, directory):
         "headers": headers,
         "row_count": row_count
     }
+
+
+# ==========================================
+# CRON-DERIVED PLACEMENT COLUMNS
+# ==========================================
+
+DERIVED_CONFIG = {
+    14173: dict(date_col=20, batch_col=25, job_col=29, required_col=None, ordinal=False),
+    14174: dict(date_col=8, batch_col=7, job_col=41, required_col=6, ordinal=True),
+}
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def parse_placement_date(value):
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).date()
+    except ValueError:
+        pass
+    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%d %b %Y", "%d %B %Y",
+                "%b %d, %Y", "%B %d, %Y", "%Y/%m/%d",
+                "%d/%m/%Y %H:%M:%S", "%d-%m-%Y %H:%M:%S"):
+        try:
+            return datetime.strptime(value, fmt).date()
+        except ValueError:
+            continue
+    try:
+        return date(1899, 12, 30) + timedelta(days=float(value))
+    except (ValueError, OverflowError):
+        raise ValueError(f"Unsupported placement date: {value!r}") from None
+
+
+def format_week_day(day, ordinal=False):
+    n = day.day
+    suffix = ""
+    if ordinal:
+        suffix = "th" if 11 <= n % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix} {MONTHS[day.month - 1]}"
+
+
+def placement_week(value, ordinal=False):
+    day = parse_placement_date(value)
+    if day is None:
+        return ""
+    start = day - timedelta(days=day.weekday())
+    end = start + timedelta(days=6)
+    return f"{format_week_day(start, ordinal)} to {format_week_day(end, ordinal)}"
+
+
+def enrich_placement_export(export):
+    config = DERIVED_CONFIG.get(export["card_id"])
+    if config is None:
+        return export
+    source = export["path"]
+    target = source.with_name(source.stem + "_enriched.csv")
+    headers = export["headers"]
+    # Guard against a changed source column order for the job ID.
+    job_header = normalize_columns([headers[config["job_col"]]])[0]
+    if job_header not in {"job_opening_id", "jobopeningid", "job_id", "job_openingid"}:
+        raise RuntimeError(f"Unexpected job ID header in card {export['card_id']}: {job_header}")
+    flags = defaultdict(int)
+    with open(source, encoding="utf-8-sig", newline="") as file:
+        reader = csv.reader(file)
+        next(reader)
+        for row in reader:
+            jid = row[config["job_col"]]
+            batch = re.sub(r" +", " ", row[config["batch_col"]].strip(" "))
+            required = config["required_col"]
+            if not jid or not batch or (required is not None and not row[required]):
+                continue
+            flags[jid.casefold()] |= 1 if batch.casefold() == "newton access" else 2
+    labels = {0: "", 1: "Access only", 2: "Internal", 3: "Internal + Access"}
+    new_headers = headers + ["Date Range", "Classification"]
+    count = 0
+    with open(source, encoding="utf-8-sig", newline="") as infile, \
+         open(target, "w", encoding="utf-8", newline="") as outfile:
+        reader = csv.reader(infile)
+        writer = csv.writer(outfile)
+        next(reader)
+        writer.writerow(new_headers)
+        for row_number, row in enumerate(reader, start=2):
+            try:
+                week = placement_week(row[config["date_col"]], config["ordinal"])
+            except ValueError as exc:
+                raise ValueError(f"Card {export['card_id']}, CSV row {row_number}: {exc}") from exc
+            jid = row[config["job_col"]]
+            classification = labels[flags.get(jid.casefold(), 0)] if jid else ""
+            writer.writerow(row + [week, classification])
+            count += 1
+    if count != export["row_count"]:
+        raise RuntimeError("Enriched CSV row count mismatch")
+    logger.info("Enriched card %s: %s rows, %s columns", export["card_id"], count, len(new_headers))
+    return {**export, "path": target, "headers": new_headers, "columns": len(new_headers)}
 
 
 # ==========================================
@@ -1643,7 +1740,7 @@ def main():
                 directory
             )
 
-            exports.append(export)
+            exports.append(enrich_placement_export(export))
 
         # ==================================
         # STEP 2: VALIDATE SHEETS CONFIG
